@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+.DS_Store
+._*
+
+# Ignore datasets and generated artifacts; keep directory markers and samples.
+/data/raw/*/*
+!/data/raw/*/.gitkeep
+!/data/raw/*/samples/
+/data/processed/*
+!/data/processed/.gitkeep
+/data/indexes/*
+!/data/indexes/.gitkeep
+/reports/*
+!/reports/.gitkeep
+!/reports/*.md

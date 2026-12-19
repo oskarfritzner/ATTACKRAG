@@ -1,0 +1,12 @@
+sentence-transformers
+faiss-cpu
+rank-bm25
+numpy
+pymupdf
+pyyaml
+beautifulsoup4
+openai
+python-dotenv
+ragas
+pandas
+pytest
