@@ -1,7 +1,6 @@
 """Member 1: document parsing, metadata extraction, and chunking."""
 """Member 1: document parsing, metadata extraction, and chunking."""
 
-from __future__ import annotations
 
 import json
 import re
