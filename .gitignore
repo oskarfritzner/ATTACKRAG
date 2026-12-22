@@ -6,14 +6,15 @@ __pycache__/
 .DS_Store
 ._*
 
-# Ignore datasets and generated artifacts; keep directory markers and samples.
-/data/raw/*/*
-!/data/raw/*/.gitkeep
-!/data/raw/*/samples/
+# Generated data
 /data/processed/*
 !/data/processed/.gitkeep
+
+# Generated vector indexes
 /data/indexes/*
 !/data/indexes/.gitkeep
+
+# Generated evaluation reports
 /reports/*
 !/reports/.gitkeep
 !/reports/*.md
