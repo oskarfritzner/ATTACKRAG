@@ -54,6 +54,33 @@ Set your own values in `.env`; never commit credentials. Provider integration is
 not implemented. Run `python -m pytest` for tests; the existing component tests
 are skipped until implemented.
 
+## Building the dense index
+
+After ingestion has generated `data/processed/chunks.json`, run:
+
+```sh
+OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false python -m src.indexer
+```
+The indexer uses BGE-small-en-v1.5 to generate normalized embeddings
+and stores them in a FAISS HNSW index using cosine similarity.
+
+Generated files in `data/indexes/`:
+- `chunks.faiss` — vector index
+- `chunks.json` — original chunk mapping
+- `index_config.json` — embedding model and index configuration
+
+The embedding model is downloaded automatically on the first run.
+CPU is used by default.
+
+Run indexing tests with:
+
+```sh
+python -m pytest tests/test_indexer.py
+```
+
+Rebuild the index whenever the document chunks or embedding model change.
+The indexer warns when chunks exceed the model's token limit.
+
 ## Collaboration
 
 Use individual branches and commits, then open pull requests for review.
