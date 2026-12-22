@@ -80,6 +80,33 @@ python -m pytest tests/test_indexer.py
 
 Rebuild the index whenever the document chunks or embedding model change.
 The indexer warns when chunks exceed the model's token limit.
+## Dense retrieval
+
+After building the index, run:
+
+```sh
+OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false python -m src.retriever "What are the main cyber threats?" --top-k 5
+```
+
+The retriever uses BGE and cosine similarity to find relevant document
+chunks in the FAISS index.
+
+Python usage:
+
+```python
+from src.retriever import DenseRetriever
+
+retriever = DenseRetriever()
+results = retriever.retrieve("What are the main cyber threats?", top_k=5)
+```
+
+Run tests:
+
+```sh
+python -m pytest tests/test_retriever.py
+```
+
+BM25, rank fusion and re-ranking are not implemented yet.
 
 ## Collaboration
 
