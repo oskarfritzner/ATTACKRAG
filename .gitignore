@@ -5,6 +5,7 @@ __pycache__/
 .env
 .DS_Store
 ._*
+.vscode/
 
 # Ignore datasets and generated artifacts; keep directory markers and samples.
 /data/raw/*/*
