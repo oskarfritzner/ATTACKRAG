@@ -1,21 +1,31 @@
-"""Dense semantic retrieval using the saved FAISS index."""
+"""Dense semantic and BM25 retrieval using the saved document chunks."""
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import faiss
 import numpy as np
+from rank_bm25 import BM25Okapi
 
 from src.indexer import DEFAULT_INDEX_DIR, MODEL_NAME, load_index, load_index_config
 from src.models import RetrievedChunk
 
 QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+TOKEN_PATTERN = re.compile(
+    r"\bCVE-\d{4}-\d{4,}\b|[a-z0-9]+(?:[._/-][a-z0-9]+)*", re.IGNORECASE
+)
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase text and retain technical identifiers as single tokens."""
+    return TOKEN_PATTERN.findall(text.lower())
 
 
 class DenseRetriever:
-    """Load the index and embedding model once for repeated queries."""
+    """Load the index, embedding model, and BM25 corpus once for repeated queries."""
 
     def __init__(
         self,
@@ -24,6 +34,8 @@ class DenseRetriever:
         model: Any | None = None,
     ) -> None:
         self.index, self.chunks = load_index(index_dir)
+        self._bm25_tokens = [tokenize(chunk.text) for chunk in self.chunks]
+        self.bm25 = BM25Okapi(self._bm25_tokens)
         self.model_name = load_index_config(index_dir)["model_name"]
         if model is None:
             from sentence_transformers import SentenceTransformer
@@ -70,18 +82,56 @@ class DenseRetriever:
             if 0 <= position < len(self.chunks)
         ]
 
+    def retrieve_bm25(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
+        """Return matching chunks ranked by BM25 score, with stable tie ordering."""
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Query must be a non-empty string.")
+        if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
+            raise ValueError("top_k must be a positive integer.")
+
+        query_tokens = tokenize(query.strip())
+        if not query_tokens:
+            return []
+
+        query_terms = set(query_tokens)
+        scores = self.bm25.get_scores(query_tokens)
+        ranked = sorted(
+            (
+                (position, float(score))
+                for position, score in enumerate(scores)
+                if query_terms.intersection(self._bm25_tokens[position])
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return [
+            RetrievedChunk(chunk=self.chunks[position], score=score)
+            for position, score in ranked[:top_k]
+        ]
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Search the dense AttackRAG index.")
+    parser = argparse.ArgumentParser(
+        description="Search the AttackRAG index with dense or BM25 retrieval."
+    )
     parser.add_argument("query", help="Question to search for")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--index-dir", type=Path, default=DEFAULT_INDEX_DIR)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--method",
+        choices=("dense", "bm25"),
+        default="dense",
+        help="Retrieval method (default: dense)",
+    )
     args = parser.parse_args()
 
     retriever = DenseRetriever(args.index_dir, device=args.device)
-    for result in retriever.retrieve(args.query, top_k=args.top_k):
-        print(f"Score: {result.score:.4f} | Chunk: {result.chunk.chunk_id}")
+    retrieve = (
+        retriever.retrieve_bm25 if args.method == "bm25" else retriever.retrieve
+    )
+    for result in retrieve(args.query, top_k=args.top_k):
+        score_label = "BM25 score" if args.method == "bm25" else "Score"
+        print(f"{score_label}: {result.score:.4f} | Chunk: {result.chunk.chunk_id}")
         print(f"Metadata: {json.dumps(result.chunk.metadata, ensure_ascii=False)}")
         print(f"Preview: {' '.join(result.chunk.text.split())[:300]}\n")
 

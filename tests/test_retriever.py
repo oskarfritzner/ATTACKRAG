@@ -10,7 +10,7 @@ import pytest
 from src import retriever
 from src.indexer import MODEL_NAME, save_index
 from src.models import DocumentChunk, RetrievedChunk
-from src.retriever import QUERY_INSTRUCTION, DenseRetriever
+from src.retriever import QUERY_INSTRUCTION, DenseRetriever, tokenize
 
 
 class FakeModel:
@@ -47,6 +47,31 @@ def test_retrieval_returns_ranked_chunks_and_normalized_scores(index_dir) -> Non
     assert all(isinstance(item, RetrievedChunk) for item in results)
     assert [item.score for item in results] == pytest.approx([1.0, 0.0])
     assert results[0].chunk.metadata == {"page": 1}
+
+
+def test_tokenize_lowercases_and_preserves_technical_identifiers() -> None:
+    assert tokenize("CVE-2024-12345 and C2-Server") == [
+        "cve-2024-12345",
+        "and",
+        "c2-server",
+    ]
+
+
+def test_bm25_returns_matching_chunks_and_breaks_ties_by_chunk_order(index_dir) -> None:
+    model = FakeModel()
+    search = DenseRetriever(index_dir, model=model)
+
+    results = search.retrieve_bm25("DOCUMENT", top_k=2)
+
+    assert [item.chunk.chunk_id for item in results] == ["first", "second"]
+    assert all(isinstance(item, RetrievedChunk) for item in results)
+    assert model.queries == []
+
+
+def test_bm25_returns_no_chunks_when_query_terms_do_not_match(index_dir) -> None:
+    search = DenseRetriever(index_dir, model=FakeModel())
+
+    assert search.retrieve_bm25("unrelated-term") == []
 
 
 def test_instruction_is_applied_only_once(index_dir) -> None:
@@ -149,3 +174,17 @@ def test_cli_displays_scores_metadata_and_preview(index_dir, monkeypatch, capsys
     assert "Chunk: first" in output
     assert '"page": 1' in output
     assert "First document" in output
+
+
+def test_cli_can_select_bm25(index_dir, monkeypatch, capsys) -> None:
+    search = DenseRetriever(index_dir, model=FakeModel())
+    monkeypatch.setattr(retriever, "DenseRetriever", lambda *args, **kwargs: search)
+    monkeypatch.setattr(
+        sys, "argv", ["retriever", "first", "--method", "bm25", "--top-k", "1"]
+    )
+
+    retriever.main()
+
+    output = capsys.readouterr().out
+    assert "BM25 score:" in output
+    assert "Chunk: first" in output
