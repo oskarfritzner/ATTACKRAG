@@ -116,13 +116,21 @@ results = retriever.retrieve_bm25("What are the main cyber threats?", top_k=5)
 BM25 scores are keyword-relevance scores, not cosine similarities or
 probabilities. BM25 returns no chunks when none of the query terms match.
 
+Use hybrid retrieval to combine dense and BM25 rankings with RRF:
+
+```sh
+python -m src.retriever "What are the main cyber threats?" --method hybrid --top-k 5
+```
+
+RRF scores are rank-fusion scores, not cosine similarities or probabilities.
+
 Run tests:
 
 ```sh
 python -m pytest tests/test_retriever.py
 ```
 
-Rank fusion and re-ranking are not implemented yet.
+Cross-encoder re-ranking is not implemented yet.
 
 ## Collaboration
 

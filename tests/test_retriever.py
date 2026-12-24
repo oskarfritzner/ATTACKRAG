@@ -10,7 +10,16 @@ import pytest
 from src import retriever
 from src.indexer import MODEL_NAME, save_index
 from src.models import DocumentChunk, RetrievedChunk
-from src.retriever import QUERY_INSTRUCTION, DenseRetriever, tokenize
+from src.retriever import (
+    QUERY_INSTRUCTION,
+    DenseRetriever,
+    reciprocal_rank_fusion,
+    tokenize,
+)
+
+
+def retrieved(chunk_id: str) -> RetrievedChunk:
+    return RetrievedChunk(DocumentChunk(chunk_id, chunk_id, {}), score=0.0)
 
 
 class FakeModel:
@@ -72,6 +81,50 @@ def test_bm25_returns_no_chunks_when_query_terms_do_not_match(index_dir) -> None
     search = DenseRetriever(index_dir, model=FakeModel())
 
     assert search.retrieve_bm25("unrelated-term") == []
+
+
+def test_rrf_combines_ranks_deduplicates_and_breaks_ties_by_chunk_id() -> None:
+    dense = [retrieved("b"), retrieved("a")]
+    bm25 = [retrieved("b"), retrieved("c")]
+
+    results = reciprocal_rank_fusion(dense, bm25)
+
+    assert [item.chunk.chunk_id for item in results] == ["b", "a", "c"]
+    assert [item.score for item in results] == pytest.approx(
+        [1 / 61 + 1 / 61, 1 / 62, 1 / 62]
+    )
+    assert results[0].chunk is dense[0].chunk
+
+
+def test_rrf_handles_empty_rankings() -> None:
+    assert reciprocal_rank_fusion([], []) == []
+    assert [item.chunk.chunk_id for item in reciprocal_rank_fusion([retrieved("x")], [])] == [
+        "x"
+    ]
+
+
+def test_hybrid_retrieval_requests_20_candidates_and_limits_results(
+    index_dir, monkeypatch
+) -> None:
+    search = DenseRetriever(index_dir, model=FakeModel())
+    calls = []
+
+    def dense(query: str, top_k: int) -> list[RetrievedChunk]:
+        calls.append(("dense", query, top_k))
+        return [retrieved("shared"), retrieved("dense")]
+
+    def bm25(query: str, top_k: int) -> list[RetrievedChunk]:
+        calls.append(("bm25", query, top_k))
+        return [retrieved("shared"), retrieved("keyword")]
+
+    monkeypatch.setattr(search, "retrieve", dense)
+    monkeypatch.setattr(search, "retrieve_bm25", bm25)
+
+    results = search.retrieve_hybrid("question", top_k=2)
+
+    assert calls == [("dense", "question", 20), ("bm25", "question", 20)]
+    assert [item.chunk.chunk_id for item in results] == ["shared", "dense"]
+    assert results[0].score == pytest.approx(1 / 61 + 1 / 61)
 
 
 def test_instruction_is_applied_only_once(index_dir) -> None:
@@ -187,4 +240,18 @@ def test_cli_can_select_bm25(index_dir, monkeypatch, capsys) -> None:
 
     output = capsys.readouterr().out
     assert "BM25 score:" in output
+    assert "Chunk: first" in output
+
+
+def test_cli_can_select_hybrid(index_dir, monkeypatch, capsys) -> None:
+    search = DenseRetriever(index_dir, model=FakeModel())
+    monkeypatch.setattr(retriever, "DenseRetriever", lambda *args, **kwargs: search)
+    monkeypatch.setattr(
+        sys, "argv", ["retriever", "first", "--method", "hybrid", "--top-k", "1"]
+    )
+
+    retriever.main()
+
+    output = capsys.readouterr().out
+    assert "RRF score:" in output
     assert "Chunk: first" in output

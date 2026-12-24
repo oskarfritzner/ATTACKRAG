@@ -24,6 +24,33 @@ def tokenize(text: str) -> list[str]:
     return TOKEN_PATTERN.findall(text.lower())
 
 
+def reciprocal_rank_fusion(
+    dense_results: list[RetrievedChunk],
+    bm25_results: list[RetrievedChunk],
+    k: int = 60,
+) -> list[RetrievedChunk]:
+    """Combine two ranked lists by chunk ID using reciprocal rank scores."""
+    if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+        raise ValueError("k must be a positive integer.")
+
+    chunks: dict[str, RetrievedChunk] = {}
+    scores: dict[str, float] = {}
+    for ranking in (dense_results, bm25_results):
+        seen_chunk_ids: set[str] = set()
+        for rank, result in enumerate(ranking, start=1):
+            chunk_id = result.chunk.chunk_id
+            if chunk_id in seen_chunk_ids:
+                continue
+            seen_chunk_ids.add(chunk_id)
+            chunks.setdefault(chunk_id, result)
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1 / (k + rank)
+
+    return [
+        RetrievedChunk(chunk=chunks[chunk_id].chunk, score=scores[chunk_id])
+        for chunk_id in sorted(scores, key=lambda item: (-scores[item], item))
+    ]
+
+
 class DenseRetriever:
     """Load the index, embedding model, and BM25 corpus once for repeated queries."""
 
@@ -108,10 +135,19 @@ class DenseRetriever:
             for position, score in ranked[:top_k]
         ]
 
+    def retrieve_hybrid(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
+        """Fuse the top dense and BM25 candidate lists with reciprocal rank fusion."""
+        if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
+            raise ValueError("top_k must be a positive integer.")
+
+        dense_results = self.retrieve(query, top_k=20)
+        bm25_results = self.retrieve_bm25(query, top_k=20)
+        return reciprocal_rank_fusion(dense_results, bm25_results)[:top_k]
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Search the AttackRAG index with dense or BM25 retrieval."
+        description="Search the AttackRAG index with dense, BM25, or hybrid retrieval."
     )
     parser.add_argument("query", help="Question to search for")
     parser.add_argument("--top-k", type=int, default=5)
@@ -119,19 +155,29 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--method",
-        choices=("dense", "bm25"),
+        choices=("dense", "bm25", "hybrid"),
         default="dense",
         help="Retrieval method (default: dense)",
     )
     args = parser.parse_args()
 
     retriever = DenseRetriever(args.index_dir, device=args.device)
-    retrieve = (
-        retriever.retrieve_bm25 if args.method == "bm25" else retriever.retrieve
-    )
+    retrieve_methods = {
+        "dense": retriever.retrieve,
+        "bm25": retriever.retrieve_bm25,
+        "hybrid": retriever.retrieve_hybrid,
+    }
+    retrieve = retrieve_methods[args.method]
+    score_labels = {
+        "dense": "Score",
+        "bm25": "BM25 score",
+        "hybrid": "RRF score",
+    }
     for result in retrieve(args.query, top_k=args.top_k):
-        score_label = "BM25 score" if args.method == "bm25" else "Score"
-        print(f"{score_label}: {result.score:.4f} | Chunk: {result.chunk.chunk_id}")
+        print(
+            f"{score_labels[args.method]}: {result.score:.4f} "
+            f"| Chunk: {result.chunk.chunk_id}"
+        )
         print(f"Metadata: {json.dumps(result.chunk.metadata, ensure_ascii=False)}")
         print(f"Preview: {' '.join(result.chunk.text.split())[:300]}\n")
 
