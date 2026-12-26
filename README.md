@@ -100,13 +100,51 @@ retriever = DenseRetriever()
 results = retriever.retrieve("What are the main cyber threats?", top_k=5)
 ```
 
+Select BM25 keyword retrieval from the CLI with `--method bm25` (dense remains
+the default):
+
+```sh
+OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false python -m src.retriever "What are the main cyber threats?" --method bm25 --top-k 5
+```
+
+Or call BM25 directly from Python:
+
+```python
+results = retriever.retrieve_bm25("What are the main cyber threats?", top_k=5)
+```
+
+BM25 scores are keyword-relevance scores, not cosine similarities or
+probabilities. BM25 returns no chunks when none of the query terms match.
+
+Use hybrid retrieval to combine dense and BM25 rankings with RRF:
+
+```sh
+python -m src.retriever "What are the main cyber threats?" --method hybrid --top-k 5
+```
+
+RRF scores are rank-fusion scores, not cosine similarities or probabilities.
+
+Re-rank up to 20 hybrid candidates with the cross-encoder (loaded only when
+requested and using CPU by default):
+
+```sh
+OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false python -m src.retriever "What are the main cyber threats?" --method reranked --top-k 5
+```
+
+```python
+results = retriever.retrieve_reranked("What are the main cyber threats?", top_k=5)
+```
+
+The cross-encoder score is a relevance score, not a calibrated probability;
+there is no score threshold for abstention. CPU inference uses float64 in this
+project's current environment to avoid non-finite logits from its float32
+checkpoint tensors, which trades some inference speed for reliable scores.
+
 Run tests:
 
 ```sh
 python -m pytest tests/test_retriever.py
 ```
-
-BM25, rank fusion and re-ranking are not implemented yet.
 
 ## Collaboration
 
