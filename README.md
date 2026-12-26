@@ -124,13 +124,27 @@ python -m src.retriever "What are the main cyber threats?" --method hybrid --top
 
 RRF scores are rank-fusion scores, not cosine similarities or probabilities.
 
+Re-rank up to 20 hybrid candidates with the cross-encoder (loaded only when
+requested and using CPU by default):
+
+```sh
+OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false python -m src.retriever "What are the main cyber threats?" --method reranked --top-k 5
+```
+
+```python
+results = retriever.retrieve_reranked("What are the main cyber threats?", top_k=5)
+```
+
+The cross-encoder score is a relevance score, not a calibrated probability;
+there is no score threshold for abstention. CPU inference uses float64 in this
+project's current environment to avoid non-finite logits from its float32
+checkpoint tensors, which trades some inference speed for reliable scores.
+
 Run tests:
 
 ```sh
 python -m pytest tests/test_retriever.py
 ```
-
-Cross-encoder re-ranking is not implemented yet.
 
 ## Collaboration
 

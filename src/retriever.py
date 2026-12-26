@@ -14,6 +14,7 @@ from src.indexer import DEFAULT_INDEX_DIR, MODEL_NAME, load_index, load_index_co
 from src.models import RetrievedChunk
 
 QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+CROSS_ENCODER_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L6-v2"
 TOKEN_PATTERN = re.compile(
     r"\bCVE-\d{4}-\d{4,}\b|[a-z0-9]+(?:[._/-][a-z0-9]+)*", re.IGNORECASE
 )
@@ -64,6 +65,8 @@ class DenseRetriever:
         self._bm25_tokens = [tokenize(chunk.text) for chunk in self.chunks]
         self.bm25 = BM25Okapi(self._bm25_tokens)
         self.model_name = load_index_config(index_dir)["model_name"]
+        self.device = device
+        self._cross_encoder: Any | None = None
         if model is None:
             from sentence_transformers import SentenceTransformer
 
@@ -144,10 +147,46 @@ class DenseRetriever:
         bm25_results = self.retrieve_bm25(query, top_k=20)
         return reciprocal_rank_fusion(dense_results, bm25_results)[:top_k]
 
+    def retrieve_reranked(
+        self, query: str, top_k: int = 5
+    ) -> list[RetrievedChunk]:
+        """Re-rank the top 20 hybrid candidates with a cross-encoder."""
+        if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
+            raise ValueError("top_k must be a positive integer.")
+
+        candidates = self.retrieve_hybrid(query, top_k=20)
+        if not candidates:
+            return []
+
+        if self._cross_encoder is None:
+            from sentence_transformers import CrossEncoder
+
+            self._cross_encoder = CrossEncoder(
+                CROSS_ENCODER_MODEL_NAME, device=self.device
+            )
+            if self.device == "cpu":
+                # Avoid this runtime's NaN logits from the checkpoint's unaligned fp32 weights.
+                self._cross_encoder.model.double()
+
+        pairs = [(query, result.chunk.text) for result in candidates]
+        scores = self._cross_encoder.predict(pairs)
+        ranked = sorted(
+            zip(candidates, scores),
+            key=lambda item: float(item[1]),
+            reverse=True,
+        )
+        return [
+            RetrievedChunk(chunk=result.chunk, score=float(score))
+            for result, score in ranked[:top_k]
+        ]
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Search the AttackRAG index with dense, BM25, or hybrid retrieval."
+        description=(
+            "Search the AttackRAG index with dense, BM25, hybrid, "
+            "or cross-encoder re-ranking."
+        )
     )
     parser.add_argument("query", help="Question to search for")
     parser.add_argument("--top-k", type=int, default=5)
@@ -155,7 +194,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--method",
-        choices=("dense", "bm25", "hybrid"),
+        choices=("dense", "bm25", "hybrid", "reranked"),
         default="dense",
         help="Retrieval method (default: dense)",
     )
@@ -166,12 +205,14 @@ def main() -> None:
         "dense": retriever.retrieve,
         "bm25": retriever.retrieve_bm25,
         "hybrid": retriever.retrieve_hybrid,
+        "reranked": retriever.retrieve_reranked,
     }
     retrieve = retrieve_methods[args.method]
     score_labels = {
         "dense": "Score",
         "bm25": "BM25 score",
         "hybrid": "RRF score",
+        "reranked": "Cross-encoder score",
     }
     for result in retrieve(args.query, top_k=args.top_k):
         print(
