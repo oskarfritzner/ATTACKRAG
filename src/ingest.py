@@ -1,6 +1,4 @@
-"""Member 1: document parsing, metadata extraction, and chunking."""
-"""Member 1: document parsing, metadata extraction, and chunking."""
-
+"""Member 1: document parsing, metadata extraction, and token-based chunking."""
 
 import json
 import re
@@ -8,28 +6,45 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-import fitz  # pymupdf
+import pymupdf
 import yaml
 from bs4 import BeautifulSoup
+from transformers import AutoTokenizer
 
 from src.models import DocumentChunk
 
+_TOKENIZER = None
 
-def _chunk_text(text: str, chunk_size: int = 300, overlap: int = 50) -> list[str]:
-    """Split text into overlapping word chunks."""
-    words = text.split()
-    if not words:
+
+def _get_tokenizer():
+    """Lazy-load the BAAI/bge-small-en-v1.5 tokenizer once."""
+    global _TOKENIZER
+    if _TOKENIZER is None:
+        _TOKENIZER = AutoTokenizer.from_pretrained("BAAI/bge-small-en-v1.5")
+    return _TOKENIZER
+
+
+def _chunk_text(text: str, chunk_size: int = 400, overlap: int = 50) -> list[str]:
+    """Split text into overlapping token chunks using BAAI/bge-small-en-v1.5."""
+    if not text or not text.strip():
         return []
-    if len(words) <= chunk_size:
-        return [" ".join(words)]
+
+    tokenizer = _get_tokenizer()
+    token_ids = tokenizer.encode(text, add_special_tokens=False, truncation=False)
+    if not token_ids:
+        return []
+    if len(token_ids) <= chunk_size:
+        return [text.strip()]
 
     chunks: list[str] = []
     step = max(1, chunk_size - overlap)
-    for start in range(0, len(words), step):
+    for start in range(0, len(token_ids), step):
         end = start + chunk_size
-        chunk = " ".join(words[start:end])
-        chunks.append(chunk)
-        if end >= len(words):
+        chunk_ids = token_ids[start:end]
+        chunk_text = tokenizer.decode(chunk_ids, skip_special_tokens=True).strip()
+        if chunk_text:
+            chunks.append(chunk_text)
+        if end >= len(token_ids):
             break
     return chunks
 
@@ -39,10 +54,26 @@ def _extract_cves(text: str) -> list[str]:
     return sorted(set(re.findall(r"CVE-\d{4}-\d{4,7}", text, flags=re.IGNORECASE)))
 
 
-def parse_pdf(path: Path, chunk_size: int = 300, overlap: int = 50) -> list[DocumentChunk]:
+def _load_kev_ids(raw_path: Path) -> set[str]:
+    """Load CVE IDs from CISA KEV catalog if present."""
+    kev_ids: set[str] = set()
+    for p in raw_path.rglob("*.json"):
+        if "cisa_catalog" in p.name.lower() or "known_exploited" in p.name.lower():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                for item in data.get("vulnerabilities", []):
+                    cve_id = item.get("cveID")
+                    if cve_id:
+                        kev_ids.add(cve_id)
+            except Exception:
+                pass
+    return kev_ids
+
+
+def parse_pdf(path: Path, chunk_size: int = 400, overlap: int = 50) -> list[DocumentChunk]:
     """Parse PDF files using PyMuPDF while preserving block reading order."""
     chunks: list[DocumentChunk] = []
-    doc = fitz.open(path)
+    doc = pymupdf.open(path)
     try:
         for page_idx, page in enumerate(doc, start=1):
             # sort=True keeps multi-column layouts in top-to-bottom, left-to-right order
@@ -68,46 +99,113 @@ def parse_pdf(path: Path, chunk_size: int = 300, overlap: int = 50) -> list[Docu
     return chunks
 
 
-def parse_json_stix(path: Path) -> list[DocumentChunk]:
-    """Parse NVD CVE JSON feeds or STIX 2.1 threat intelligence bundles."""
+def parse_json_stix(
+    path: Path,
+    kev_ids: set[str] | None = None,
+    min_cvss: float = 9.0,
+    chunk_size: int = 400,
+    overlap: int = 50,
+) -> list[DocumentChunk]:
+    """Parse CISA KEV, filtered NVD CVE 2.0 JSON, or active STIX 2.1 attack-patterns."""
     data: Any = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
     chunks: list[DocumentChunk] = []
+    kev_ids = kev_ids or set()
 
-    # Case 1: NVD CVE 2.0 JSON feed
+    # Case 1: CISA KEV Catalog (has "catalogVersion" and "vulnerabilities")
+    if isinstance(data, dict) and "catalogVersion" in data and "vulnerabilities" in data:
+        for item in data.get("vulnerabilities", []):
+            cve_id = item.get("cveID", "")
+            if not cve_id:
+                continue
+            name = item.get("vulnerabilityName", "")
+            desc = item.get("shortDescription", "")
+            action = item.get("requiredAction", "")
+            ransomware = item.get("knownRansomwareCampaignUse", "Unknown")
+            text = (
+                f"CISA KEV CVE ID: {cve_id}\n"
+                f"Name: {name}\n"
+                f"Known Ransomware Use: {ransomware}\n"
+                f"Description: {desc}\n"
+                f"Required Action: {action}"
+            )
+            parts = _chunk_text(text, chunk_size, overlap)
+            for part_idx, part in enumerate(parts, start=1):
+                chunk_id = (
+                    f"{path.stem}::{cve_id}"
+                    if len(parts) == 1
+                    else f"{path.stem}::{cve_id}_c{part_idx}"
+                )
+                chunks.append(
+                    DocumentChunk(
+                        chunk_id=chunk_id,
+                        text=part,
+                        metadata={
+                            "source_file": path.name,
+                            "file_format": "json_kev",
+                            "cve_id": cve_id,
+                            "in_kev": True,
+                            "ransomware": ransomware,
+                        },
+                    )
+                )
+        return chunks
+
+    # Case 2: NVD CVE 2.0 JSON feed (filtered to KEV or CVSS >= min_cvss)
     if isinstance(data, dict) and "vulnerabilities" in data:
         for idx, item in enumerate(data.get("vulnerabilities", []), start=1):
             cve = item.get("cve", {})
             cve_id = cve.get("id", f"unknown_{idx}")
+            cvss_score = None
+            metrics = cve.get("metrics", {})
+            for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+                if key in metrics and metrics[key]:
+                    cvss_score = metrics[key][0].get("cvssData", {}).get("baseScore")
+                    break
+
+            in_kev = cve_id in kev_ids
+            if not in_kev and (cvss_score is None or cvss_score < min_cvss):
+                continue
+
             descriptions = cve.get("descriptions", [])
             desc_text = next(
                 (d.get("value", "") for d in descriptions if d.get("lang") == "en"),
                 "",
             )
-            cvss_score = None
-            metrics = cve.get("metrics", {})
-            for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
-                if key in metrics and metrics[key]:
-                    cvss_score = metrics[key][0].get("cvssData", {}).get("baseScore")
-                    break
-            text = f"CVE ID: {cve_id}\nCVSS Score: {cvss_score}\nDescription: {desc_text}"
-            chunks.append(
-                DocumentChunk(
-                    chunk_id=f"{path.stem}::{cve_id}",
-                    text=text.strip(),
-                    metadata={
-                        "source_file": path.name,
-                        "file_format": "json_nvd",
-                        "cve_id": cve_id,
-                        "cvss": cvss_score,
-                    },
-                )
+            text = (
+                f"CVE ID: {cve_id}\n"
+                f"CVSS Score: {cvss_score}\n"
+                f"In CISA KEV: {in_kev}\n"
+                f"Description: {desc_text}"
             )
+            parts = _chunk_text(text, chunk_size, overlap)
+            for part_idx, part in enumerate(parts, start=1):
+                chunk_id = (
+                    f"{path.stem}::{cve_id}"
+                    if len(parts) == 1
+                    else f"{path.stem}::{cve_id}_c{part_idx}"
+                )
+                chunks.append(
+                    DocumentChunk(
+                        chunk_id=chunk_id,
+                        text=part,
+                        metadata={
+                            "source_file": path.name,
+                            "file_format": "json_nvd",
+                            "cve_id": cve_id,
+                            "cvss": cvss_score,
+                            "in_kev": in_kev,
+                        },
+                    )
+                )
         return chunks
 
-    # Case 2: STIX 2.1 Bundle
+    # Case 3: STIX 2.1 Bundle (active attack-patterns only)
     if isinstance(data, dict) and "objects" in data:
         for idx, obj in enumerate(data.get("objects", []), start=1):
-            stix_type = obj.get("type", "unknown")
+            if obj.get("type") != "attack-pattern":
+                continue
+            if obj.get("revoked") or obj.get("x_mitre_deprecated"):
+                continue
             name = obj.get("name", "")
             description = obj.get("description", "")
             if not (name or description):
@@ -117,25 +215,37 @@ def parse_json_stix(path: Path) -> list[DocumentChunk]:
                 for phase in obj.get("kill_chain_phases", [])
                 if phase.get("phase_name")
             ]
-            text = f"STIX Type: {stix_type}\nName: {name}\nDescription: {description}"
-            chunks.append(
-                DocumentChunk(
-                    chunk_id=f"{path.stem}::stix_{idx}",
-                    text=text.strip(),
-                    metadata={
-                        "source_file": path.name,
-                        "file_format": "stix_2.1",
-                        "stix_type": stix_type,
-                        "tactic": tactics,
-                        "cve_ids": _extract_cves(text),
-                    },
-                )
+            text = (
+                f"STIX Type: attack-pattern\n"
+                f"Name: {name}\n"
+                f"Tactics: {', '.join(tactics)}\n"
+                f"Description: {description}"
             )
+            parts = _chunk_text(text, chunk_size, overlap)
+            for part_idx, part in enumerate(parts, start=1):
+                chunk_id = (
+                    f"{path.stem}::stix_{idx}"
+                    if len(parts) == 1
+                    else f"{path.stem}::stix_{idx}_c{part_idx}"
+                )
+                chunks.append(
+                    DocumentChunk(
+                        chunk_id=chunk_id,
+                        text=part,
+                        metadata={
+                            "source_file": path.name,
+                            "file_format": "stix_2.1",
+                            "stix_type": "attack-pattern",
+                            "tactic": tactics,
+                            "cve_ids": _extract_cves(part),
+                        },
+                    )
+                )
         return chunks
 
     # Fallback: generic JSON document
     raw_text = json.dumps(data, indent=2)
-    for part_idx, part in enumerate(_chunk_text(raw_text), start=1):
+    for part_idx, part in enumerate(_chunk_text(raw_text, chunk_size, overlap), start=1):
         chunks.append(
             DocumentChunk(
                 chunk_id=f"{path.stem}::json_{part_idx}",
@@ -150,8 +260,8 @@ def parse_json_stix(path: Path) -> list[DocumentChunk]:
     return chunks
 
 
-def parse_yaml(path: Path) -> list[DocumentChunk]:
-    """Parse YAML / Sigma detection rules atomically to preserve syntax boundaries."""
+def parse_yaml(path: Path, chunk_size: int = 400, overlap: int = 50) -> list[DocumentChunk]:
+    """Parse YAML / Sigma detection rules with token-based chunking when over limit."""
     raw_text = path.read_text(encoding="utf-8", errors="ignore")
     chunks: list[DocumentChunk] = []
 
@@ -169,25 +279,32 @@ def parse_yaml(path: Path) -> list[DocumentChunk]:
             f"Tags: {', '.join(tags) if isinstance(tags, list) else tags}\n\n"
             f"Raw YAML Rule:\n{raw_text.strip()}"
         )
-        chunks.append(
-            DocumentChunk(
-                chunk_id=f"{path.stem}::yaml_{idx}",
-                text=text.strip(),
-                metadata={
-                    "source_file": path.name,
-                    "file_format": "yaml",
-                    "title": title,
-                    "level": level,
-                    "tactic": tags if isinstance(tags, list) else [],
-                    "cve_ids": _extract_cves(text),
-                },
+        parts = _chunk_text(text, chunk_size, overlap)
+        for part_idx, part in enumerate(parts, start=1):
+            chunk_id = (
+                f"{path.stem}::yaml_{idx}"
+                if len(parts) == 1
+                else f"{path.stem}::yaml_{idx}_c{part_idx}"
             )
-        )
+            chunks.append(
+                DocumentChunk(
+                    chunk_id=chunk_id,
+                    text=part,
+                    metadata={
+                        "source_file": path.name,
+                        "file_format": "yaml",
+                        "title": title,
+                        "level": level,
+                        "tactic": tags if isinstance(tags, list) else [],
+                        "cve_ids": _extract_cves(part),
+                    },
+                )
+            )
     return chunks
 
 
 def parse_markdown_or_html(
-    path: Path, chunk_size: int = 300, overlap: int = 50
+    path: Path, chunk_size: int = 400, overlap: int = 50
 ) -> list[DocumentChunk]:
     """Parse Markdown by heading hierarchy or HTML via BeautifulSoup."""
     raw_text = path.read_text(encoding="utf-8", errors="ignore")
@@ -244,6 +361,7 @@ def ingest_directory(
 ) -> list[DocumentChunk]:
     """Walk raw_dir, parse all supported formats, and optionally save chunks to JSON."""
     raw_path = Path(raw_dir)
+    kev_ids = _load_kev_ids(raw_path)
     all_chunks: list[DocumentChunk] = []
 
     for file_path in sorted(raw_path.rglob("*")):
@@ -253,7 +371,7 @@ def ingest_directory(
         if ext == ".pdf":
             all_chunks.extend(parse_pdf(file_path))
         elif ext == ".json":
-            all_chunks.extend(parse_json_stix(file_path))
+            all_chunks.extend(parse_json_stix(file_path, kev_ids=kev_ids))
         elif ext in {".yml", ".yaml"}:
             all_chunks.extend(parse_yaml(file_path))
         elif ext in {".md", ".markdown", ".html", ".htm"}:
